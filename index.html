@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Girasoles Digitales — Flores que nunca se marchitan</title>
+  <style>
+    :root {
+      --bg: #07080d;
+      --panel: rgba(16, 18, 28, 0.72);
+      --border: rgba(255, 214, 10, 0.22);
+      --text: #f8f5ec;
+      --muted: rgba(248, 245, 236, 0.65);
+      --accent: #ffd60a;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 42%, #151726 0%, #090a11 58%, #050508 100%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+      touch-action: none;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+    canvas:active { cursor: grabbing; }
+
+    .hud-top {
+      position: fixed;
+      top: max(14px, env(safe-area-inset-top));
+      left: 50%;
+      transform: translateX(-50%);
+      text-align: center;
+      pointer-events: none;
+      z-index: 10;
+      width: min(92vw, 520px);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+    .subtitle {
+      margin-top: 6px;
+      font-size: 13px;
+      color: var(--muted);
+      text-shadow: 0 2px 10px rgba(0,0,0,0.8);
+    }
+
+    .controls {
+      position: fixed;
+      bottom: max(16px, env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid rgba(255,255,255,0.12);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      z-index: 10;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+    }
+    .btn {
+      border: 0;
+      background: rgba(255,255,255,0.08);
+      color: var(--text);
+      height: 34px;
+      min-width: 34px;
+      padding: 0 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.2s, transform 0.15s;
+    }
+    .btn:active { transform: scale(0.94); }
+    .btn:hover { background: rgba(255,255,255,0.16); }
+    .btn-accent {
+      background: rgba(255, 214, 10, 0.18);
+      color: var(--accent);
+      border: 1px solid rgba(255, 214, 10, 0.35);
+    }
+    .zoom-label {
+      font-size: 12px;
+      color: var(--muted);
+      min-width: 44px;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <div class="hud-top">
+    <div class="badge">🌻 Flores digitales que nunca se marchitan</div>
+    <div class="subtitle">Haz zoom para leer cada palabra · Arrastra para explorar</div>
+  </div>
+
+  <canvas id="scene"></canvas>
+
+  <div class="controls">
+    <button class="btn" id="zoomOut" aria-label="Alejar">−</button>
+    <span class="zoom-label" id="zoomVal">100%</span>
+    <button class="btn" id="zoomIn" aria-label="Acercar">+</button>
+    <button class="btn" id="resetView">Centrar</button>
+    <button class="btn btn-accent" id="replayBtn">Florecer</button>
+  </div>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById('scene');
+      const ctx = canvas.getContext('2d');
+      const zoomValEl = document.getElementById('zoomVal');
+
+      let W = 0, H = 0, DPR = 1;
+      const cam = { x: 0, y: 0, zoom: 1, targetZoom: 1, targetX: 0, targetY: 0 };
+      let startTime = performance.now();
+
+      function resize() {
+        DPR = Math.min(window.devicePixelRatio || 1, 2.5);
+        W = window.innerWidth;
+        H = window.innerHeight;
+        canvas.width = Math.floor(W * DPR);
+        canvas.height = Math.floor(H * DPR);
+      }
+      window.addEventListener('resize', resize);
+      resize();
+
+      // Generador pseudoaleatorio determinista para mantener posiciones estables
+      function mulberry32(a) {
+        return function() {
+          let t = a += 0x6D2B79F5;
+          t = Math.imul(t ^ t >>> 15, t | 1);
+          t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+          return ((t ^ t >>> 14) >>> 0) / 4294967296;
+        };
+      }
+      const rand = mulberry32(20261219);
+
+      // Colección de palabras precalculadas en coordenadas normalizadas (mundo de -360..360 x -480..480)
+      const items = [];
+      function pushWord(x, y, angle, text, color, size, alpha, layer, group, phase = 0) {
+        items.push({ x, y, angle, text, color, size, alpha, layer, group, phase });
+      }
+
+      // 1. TALLOS Y HOJAS ("tallo", "hoja")
+      function buildStem(x0, y0, cx, cy, x1, y1, steps, group) {
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const mt = 1 - t;
+          const x = mt * mt * x0 + 2 * mt * t * cx + t * t * x1;
+          const y = mt * mt * y0 + 2 * mt * t * cy + t * t * y1;
+          const dx = 2 * mt * (cx - x0) + 2 * t * (x1 - cx);
+          const dy = 2 * mt * (cy - y0) + 2 * t * (y1 - cy);
+          const ang = Math.atan2(dy, dx);
+          const shade = i % 2 === 0 ? '#2d6a4f' : '#40916c';
+          pushWord(x, y, ang, 'tallo', shade, 6.2, 0.92, 1, group, t * 2);
+        }
+      }
+
+      function buildLeaf(ox, oy, ang, len, wid, group) {
+        const rows = 9;
+        for (let r = 0; r < rows; r++) {
+          const u = r / (rows - 1);
+          const dist = u * len;
+          const halfW = Math.sin(u * Math.PI) * wid;
+          const cols = Math.max(1, Math.round(halfW / 5));
+          for (let c = -cols; c <= cols; c++) {
+            const lx = dist;
+            const ly = c * 4.5;
+            const wx = ox + lx * Math.cos(ang) - ly * Math.sin(ang);
+            const wy = oy + lx * Math.sin(ang) + ly * Math.cos(ang);
+            const palette = ['#2d6a4f', '#40916c', '#52b788', '#74c69d'];
+            const col = palette[Math.floor(rand() * palette.length)];
+            pushWord(wx, wy, ang + c * 0.04, 'hoja', col, 5.2, 0.88, 1, group, u);
+          }
+        }
+      }
+
+      // Tallos del ramo hacia el punto de amarre (0, 150)
+      buildStem(0, 270, -18, 90, -10, -135, 36, 'stem');
+      buildStem(-8, 270, -85, 85, -112, -45, 32, 'stem');
+      buildStem(10, 270, 92, 95, 118, -32, 32, 'stem');
+      buildStem(-4, 270, -52, 60, -76, -155, 34, 'stem');
+      buildStem(6, 270, 58, 70, 82, -148, 34, 'stem');
+
+      buildLeaf(-76, 38, -2.55, 72, 24, 'leaf');
+      buildLeaf(82, 46, -0.55, 76, 25, 'leaf');
+      buildLeaf(-44, 92, -2.35, 60, 20, 'leaf');
+      buildLeaf(50, 102, -0.75, 58, 20, 'leaf');
+
+      // 2. LIRIOS ("lirio & flor")
+      function buildLily(cx, cy, scale, rotOffset, group) {
+        const petals = 6;
+        const colors = ['#fff1e6', '#fde2e4', '#fad2e1', '#ffccd5', '#ffffff'];
+        for (let p = 0; p < petals; p++) {
+          const baseAng = (p / petals) * Math.PI * 2 + rotOffset;
+          const rings = 7;
+          for (let r = 1; r <= rings; r++) {
+            const dist = r * 7.2 * scale;
+            const spread = (1 - r / (rings + 2)) * 0.28;
+            for (let s = -1; s <= 1; s++) {
+              const a = baseAng + s * spread * 0.45;
+              const x = cx + Math.cos(a) * dist;
+              const y = cy + Math.sin(a) * dist;
+              const col = r <= 2 ? '#ffb5a7' : colors[Math.floor(rand() * colors.length)];
+              pushWord(x, y, a, 'lirio & flor', col, 4.4 * scale, 0.9, 2, group, r * 0.3 + p);
+            }
+          }
+        }
+        // Estambres del lirio
+        for (let i = 0; i < 6; i++) {
+          const a = (i / 6) * Math.PI * 2 + rotOffset + 0.25;
+          pushWord(cx + Math.cos(a) * 9 * scale, cy + Math.sin(a) * 9 * scale, a, 'flor', '#ffd166', 4.2 * scale, 0.95, 2, group, i);
+        }
+      }
+
+      buildLily(-78, -162, 0.92, 0.2, 'lily1');
+      buildLily(84, -152, 0.9, -0.3, 'lily2');
+      buildLily(-12, -218, 0.78, 0.5, 'lily3');
+
+      // 3. GIRASOLES ("girasol", centro con "sol" y "semilla")
+      function buildSunflower(cx, cy, radius, petalCount, group) {
+        // Pétalos en 2 capas (trasera más cálida/naranja, delantera amarillo brillante)
+        const backColors = ['#f48c06', '#e85d04', '#faa307'];
+        const frontColors = ['#ffd60a', '#ffea00', '#ffb703', '#ffc300'];
+
+        for (let layer = 0; layer < 2; layer++) {
+          const count = petalCount;
+          const angleOffset = layer === 0 ? 0 : Math.PI / count;
+          for (let p = 0; p < count; p++) {
+            const ang = (p / count) * Math.PI * 2 + angleOffset;
+            const steps = 6;
+            for (let s = 0; s < steps; s++) {
+              const t = s / (steps - 1);
+              const dist = radius * (0.42 + t * 0.62);
+              const jitter = (rand() - 0.5) * 2.2;
+              const x = cx + Math.cos(ang) * dist + jitter;
+              const y = cy + Math.sin(ang) * dist + jitter;
+              const palette = layer === 0 ? backColors : frontColors;
+              const col = palette[Math.floor(rand() * palette.length)];
+              const fontSize = (4.6 + (1 - Math.abs(t - 0.45)) * 1.4) * (radius / 78);
+              pushWord(x, y, ang, 'girasol', col, fontSize, layer === 0 ? 0.86 : 0.97, 3 + layer, group, p * 0.25 + t);
+            }
+          }
+        }
+
+        // Centro con espiral de Fibonacci (filotaxis real)
+        const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+        const seeds = Math.round(radius * 1.35);
+        const maxSeedR = radius * 0.41;
+        for (let i = 0; i < seeds; i++) {
+          const r = maxSeedR * Math.sqrt(i / seeds);
+          const theta = i * goldenAngle;
+          const x = cx + Math.cos(theta) * r;
+          const y = cy + Math.sin(theta) * r;
+          const ratio = r / maxSeedR;
+          const col = ratio < 0.35 ? '#3c1e08' : ratio < 0.72 ? '#582f0e' : '#7f4f24';
+          const word = i % 3 === 0 ? 'sol' : 'girasol';
+          pushWord(x, y, theta + Math.PI / 2, word, col, 4.1 * (radius / 78), 0.96, 5, group, i * 0.05);
+        }
+      }
+
+      buildSunflower(-10, -128, 84, 24, 'sun1');
+      buildSunflower(-110, -40, 68, 22, 'sun2');
+      buildSunflower(114, -28, 70, 22, 'sun3');
+
+      // 4. PAPEL ENVOLTORIO DEL RAMO ("papel" y "lazo")
+      function buildWrappingPaper() {
+        const paperColors = ['#e6ccb2', '#ddb892', '#d4a373', '#ede0d4', '#b08968'];
+        const rows = 26;
+        for (let r = 0; r < rows; r++) {
+          const t = r / (rows - 1); // 0 arriba, 1 abajo
+          const y = 32 + t * 245;
+          const halfW = 148 * (1 - t * 0.78) + Math.sin(t * Math.PI) * 14;
+          const stepX = 24;
+          for (let x = -halfW; x <= halfW; x += stepX) {
+            const edgeFactor = Math.abs(x) / (halfW + 1);
+            const col = edgeFactor > 0.72 ? '#b08968' : paperColors[Math.floor(rand() * paperColors.length)];
+            const tilt = (x / (halfW + 1)) * 0.25;
+            pushWord(x, y, tilt, 'papel', col, 6.2 - t * 1.1, 0.88, 6, 'paper', t * 3);
+          }
+        }
+        // Lazo central del ramo
+        for (let i = -4; i <= 4; i++) {
+          pushWord(i * 11, 152, i * 0.06, 'lazo', '#ffb703', 6.4, 0.96, 7, 'ribbon', i);
+        }
+        for (let side of [-1, 1]) {
+          for (let k = 1; k <= 5; k++) {
+            pushWord(side * k * 10, 154 + k * 7, side * 0.45, 'lazo', '#fb8500', 5.8, 0.92, 7, 'ribbon', k);
+          }
+        }
+      }
+      buildWrappingPaper();
+
+      // 5. MARIPOSA MORPHO AZUL ("mariposa & vuela")
+      function buildButterfly(bx, by) {
+        const blues = ['#00b4d8', '#0096c7', '#48cae4', '#90e0ef', '#caf0f8'];
+        for (const side of [-1, 1]) {
+          // Ala superior
+          for (let r = 1; r <= 7; r++) {
+            for (let a = -0.8; a <= 0.35; a += 0.26) {
+              const dist = r * 7.5;
+              const wx = side * Math.cos(a) * dist;
+              const wy = Math.sin(a) * dist - r * 1.8;
+              const col = r >= 6 ? '#03045e' : blues[Math.floor(rand() * blues.length)];
+              pushWord(bx + wx, by + wy, side * a, 'mariposa & vuela', col, 4.3, 0.96, 8, 'butterfly', side);
+            }
+          }
+          // Ala inferior
+          for (let r = 1; r <= 5; r++) {
+            for (let a = 0.35; a <= 1.15; a += 0.28) {
+              const dist = r * 6.5;
+              const wx = side * Math.cos(a) * dist;
+              const wy = Math.sin(a) * dist + 6;
+              const col = r >= 5 ? '#023e8a' : blues[Math.floor(rand() * blues.length)];
+              pushWord(bx + wx, by + wy, side * a, 'mariposa', col, 4.1, 0.94, 8, 'butterfly', side);
+            }
+          }
+        }
+        // Cuerpo de la mariposa
+        for (let b = -14; b <= 16; b += 7) {
+          pushWord(bx, by + b, Math.PI / 2, 'vuela', '#caf0f8', 4.4, 0.98, 9, 'butterfly', 0);
+        }
+      }
+      buildButterfly(118, -196);
+
+      // Partículas doradas flotantes
+      const particles = Array.from({ length: 42 }, () => ({
+        x: (rand() - 0.5) * 520,
+        y: (rand() - 0.5) * 640,
+        r: 1 + rand() * 2.2,
+        speed: 0.25 + rand() * 0.55,
+        phase: rand() * Math.PI * 2
+      }));
+
+      // Ordenar por capa de dibujo
+      items.sort((a, b) => a.layer - b.layer);
+
+      // Interacción táctil (Pinch-to-zoom + Pan) y Ratón
+      const pointers = new Map();
+      let lastDist = null;
+      let lastMid = null;
+
+      function clampZoom(z) { return Math.min(7.5, Math.max(0.55, z)); }
+      function updateZoomUI() {
+        zoomValEl.textContent = Math.round(cam.targetZoom * 100) + '%';
+      }
+
+      canvas.addEventListener('pointerdown', (e) => {
+        canvas.setPointerCapture(e.pointerId);
+        pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        lastDist = null;
+        lastMid = null;
+      });
+
+      canvas.addEventListener('pointermove', (e) => {
+        if (!pointers.has(e.pointerId)) return;
+        const prev = pointers.get(e.pointerId);
+        const curr = { x: e.clientX, y: e.clientY };
+        pointers.set(e.pointerId, curr);
+
+        if (pointers.size === 1) {
+          cam.targetX += curr.x - prev.x;
+          cam.targetY += curr.y - prev.y;
+        } else if (pointers.size === 2) {
+          const pts = Array.from(pointers.values());
+          const dx = pts[0].x - pts[1].x;
+          const dy = pts[0].y - pts[1].y;
+          const dist = Math.hypot(dx, dy);
+          const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+
+          if (lastDist !== null && lastMid !== null) {
+            const factor = dist / lastDist;
+            const nextZoom = clampZoom(cam.targetZoom * factor);
+            const ratio = nextZoom / cam.targetZoom;
+            const cx = mid.x - W / 2;
+            const cy = mid.y - H / 2;
+            cam.targetX = cx - (cx - cam.targetX) * ratio + (mid.x - lastMid.x);
+            cam.targetY = cy - (cy - cam.targetY) * ratio + (mid.y - lastMid.y);
+            cam.targetZoom = nextZoom;
+            updateZoomUI();
+          }
+          lastDist = dist;
+          lastMid = mid;
+        }
+      });
+
+      function endPointer(e) {
+        pointers.delete(e.pointerId);
+        lastDist = null;
+        lastMid = null;
+      }
+      canvas.addEventListener('pointerup', endPointer);
+      canvas.addEventListener('pointercancel', endPointer);
+
+      canvas.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.14 : 0.88;
+        const nextZoom = clampZoom(cam.targetZoom * factor);
+        const ratio = nextZoom / cam.targetZoom;
+        const cx = e.clientX - W / 2;
+        const cy = e.clientY - H / 2;
+        cam.targetX = cx - (cx - cam.targetX) * ratio;
+        cam.targetY = cy - (cy - cam.targetY) * ratio;
+        cam.targetZoom = nextZoom;
+        updateZoomUI();
+      }, { passive: false });
+
+      document.getElementById('zoomIn').addEventListener('click', () => {
+        cam.targetZoom = clampZoom(cam.targetZoom * 1.35);
+        updateZoomUI();
+      });
+      document.getElementById('zoomOut').addEventListener('click', () => {
+        cam.targetZoom = clampZoom(cam.targetZoom / 1.35);
+        updateZoomUI();
+      });
+      document.getElementById('resetView').addEventListener('click', () => {
+        cam.targetZoom = 1;
+        cam.targetX = 0;
+        cam.targetY = 0;
+        updateZoomUI();
+      });
+      document.getElementById('replayBtn').addEventListener('click', () => {
+        startTime = performance.now();
+      });
+
+      // Render loop 60fps
+      function render(now) {
+        const elapsed = (now - startTime) / 1000;
+        cam.zoom += (cam.targetZoom - cam.zoom) * 0.18;
+        cam.x += (cam.targetX - cam.x) * 0.18;
+        cam.y += (cam.targetY - cam.y) * 0.18;
+
+        ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+        ctx.clearRect(0, 0, W, H);
+
+        // Escala base responsiva para iPhone y PC
+        const baseScale = Math.min(W / 380, H / 620) * cam.zoom;
+        const originX = W / 2 + cam.x;
+        const originY = H / 2 + cam.y + 18 * baseScale;
+
+        ctx.save();
+        ctx.translate(originX, originY);
+        ctx.scale(baseScale, baseScale);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        // Partículas doradas
+        for (const p of particles) {
+          const py = ((p.y - elapsed * p.speed * 16 + 320) % 640) - 320;
+          const px = p.x + Math.sin(elapsed * 0.9 + p.phase) * 12;
+          const glow = 0.25 + 0.35 * Math.sin(elapsed * 2 + p.phase);
+          ctx.fillStyle = `rgba(255, 220, 90, ${glow.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(px, py, p.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Palabras del ramo con floración progresiva y brisa suave
+        const bloomProgress = Math.min(1, elapsed / 2.6);
+        const wingFlap = Math.sin(elapsed * 5.2); // Aleteo sutil de la mariposa
+
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          const appearAt = (it.layer - 1) * 0.085;
+          if (bloomProgress < appearAt) continue;
+          const localT = Math.min(1, (bloomProgress - appearAt) / 0.28);
+          const ease = 1 - Math.pow(1 - localT, 3);
+
+          let x = it.x;
+          let y = it.y;
+          let ang = it.angle;
+
+          // Brisa suave en flores
+          if (it.group.startsWith('sun') || it.group.startsWith('lily')) {
+            const sway = Math.sin(elapsed * 1.4 + it.phase) * 1.4;
+            x += sway;
+            y += Math.cos(elapsed * 1.1 + it.phase) * 0.7;
+          }
+
+          // Aleteo y vuelo suave de la mariposa
+          if (it.group === 'butterfly') {
+            const dx = x - 118;
+            x = 118 + dx * (0.78 + 0.22 * wingFlap) + Math.sin(elapsed * 1.8) * 3;
+            y += Math.cos(elapsed * 2.4) * 3.5;
+          }
+
+          ctx.save();
+          ctx.translate(x * ease, y * ease);
+          ctx.rotate(ang);
+          ctx.globalAlpha = it.alpha * ease;
+          ctx.fillStyle = it.color;
+          ctx.font = `600 ${it.size.toFixed(2)}px "SF Mono", "Fira Code", Consolas, monospace`;
+          ctx.fillText(it.text, 0, 0);
+          ctx.restore();
+        }
+
+        ctx.restore();
+        requestAnimationFrame(render);
+      }
+
+      requestAnimationFrame(render);
+    })();
+  </script>
+</body>
+</html>
